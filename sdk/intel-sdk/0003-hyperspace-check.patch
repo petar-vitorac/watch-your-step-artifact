@@ -1,0 +1,623 @@
+diff --git a/common/inc/internal/thread_data.h b/common/inc/internal/thread_data.h
+index 27d4b0e6..2fdf4e1d 100644
+--- a/common/inc/internal/thread_data.h
++++ b/common/inc/internal/thread_data.h
+@@ -122,6 +122,8 @@ typedef struct _thread_data_t
+ 
+     uint32_t    aex_notify_entropy_cache;
+     int32_t     aex_notify_entropy_remaining;
++
++    sys_word_t  coloc_role;         /* hyperthread co-location role: 0 = none, 1 = T0, 2 = T1 */
+ } thread_data_t;
+ 
+ #ifdef __cplusplus
+diff --git a/sdk/trts/linux/trts_mitigation.S b/sdk/trts/linux/trts_mitigation.S
+index cbfa6c2f..98906951 100644
+--- a/sdk/trts/linux/trts_mitigation.S
++++ b/sdk/trts/linux/trts_mitigation.S
+@@ -44,6 +44,114 @@ CYCLE_DELAY "(\n-1)" \r
+ aex_notify_c3_cache:
+     .space 0x1000 /* 4KB */
+ 
++/*
++ * Hyperthread co-location (Racing in Hyperspace) shared state.
++ * A single copy is shared by all enclave threads/TCSs, so the two racing
++ * hyperthreads (T0, T1) see the same variables. Read from Enclave.cpp via
++ * extern "C". coloc_v is the deliberately-raced variable (own cache line).
++ *
++ * coloc_sync0/1 are the restart-safe handshake words: high 32 bits = epoch,
++ * low 32 bits = round, monotonic (only grow). T0 announces on sync1 / observes
++ * sync0; T1 announces on sync0 / observes sync1. Zeroed by ecall_coloc_reset.
++ *
++ * coloc_wait0/1 are per-thread flags gating the epoch bump: 1 = the thread is
++ * mid-race (any round, measurement included), where a restart resumes at the
++ * same epoch -- no bump -- so benign timer ticks don't run the epoch away and
++ * orphan the sibling; 0 = idle between races, where the next entry takes a
++ * fresh epoch. Set at .coloc_race_t*_adopt, cleared only when the race completes
++ * (just before the verdict store's tickle redo). The flag must cover the WHOLE
++ * race: clearing it mid-race (e.g. after round 1) lets a tick during rounds
++ * 2..N bump to an epoch the finished sibling never announced -> deadlock.
++ */
++    .align 64
++.globl coloc_v
++coloc_v:
++    .space 8
++.globl coloc_sync0
++coloc_sync0:
++    .space 8
++.globl coloc_sync1
++coloc_sync1:
++    .space 8
++.globl coloc_wait0
++coloc_wait0:
++    .space 8
++.globl coloc_wait1
++coloc_wait1:
++    .space 8
++.globl coloc_verdict0
++coloc_verdict0:
++    .space 8
++.globl coloc_verdict1
++coloc_verdict1:
++    .space 8
++.globl coloc_pad0
++coloc_pad0:
++    .quad 24                 # tuned on "aeolus" (load-heavy T0 padding)
++.globl coloc_pad1
++coloc_pad1:
++    .quad 2                  # tuned on "aeolus" (load+lfence T1 padding)
++/* Verdict threshold: best-k consecutive-run count (out of COLOC_N_ROUNDS) must
++ * reach this to call co-located. Runtime-tunable (ecall_set_threshold). HyperRace
++ * used 242 for ~97% contiguity; ours runs lower, with a hard 0 floor when not
++ * co-located, so a small value (default 8) separates the two cleanly. */
++.globl coloc_threshold
++coloc_threshold:
++    .quad 40                 # for pad0=24: co-located consec well above this,
++                             # non-co-located a hard 0, so 40 keeps a wide margin
++/* Enforcement, done IN the stub on every AEX (not in the enclave instrumentation,
++ * which only runs at basic-block boundaries). coloc_enforce0/1 are PER-THREAD:
++ * 1 = abort (hard exit) when THIS thread cannot confirm co-location -- either a
++ * verdict of 0 OR a sibling that never joins the race; 0 = tolerate. "0" has two
++ * benign uses: measure-only benchmarks, and this thread's own teardown (the
++ * enclave clears only its own flag once its protected work is done, then keeps
++ * racing so the still-protected peer can confirm against it). Per-thread is
++ * required: a single flag could not let one thread finish without unprotecting
++ * the other. coloc_tries0/1: per-thread consecutive-failure counter (retry
++ * logic), reset on any good verdict. */
++.globl coloc_enforce0
++coloc_enforce0:
++    .quad 0
++.globl coloc_enforce1
++coloc_enforce1:
++    .quad 0
++.globl coloc_tries0
++coloc_tries0:
++    .quad 0
++.globl coloc_tries1
++coloc_tries1:
++    .quad 0
++/* Set to 1 by the stub on a confirmed co-location failure, just before it jumps
++ * to the out-of-region abort trap. coloc_ud_handler reads it: a #UD with this
++ * set is the trap -> real enclave abort() (not stepped over). */
++.globl coloc_abort
++coloc_abort:
++    .quad 0
++.globl coloc_scores0
++coloc_scores0:
++    .space (16 * 8)
++.globl coloc_scores1
++coloc_scores1:
++    .space (16 * 8)
++/* DIAGNOSTIC: range-only hit counts (per k, per thread) -- "read ANY sibling
++ * value", ignoring the contiguity rule. Comparing max(raw) vs max(scores) shows
++ * whether we read the sibling at all (raw high) but just not contiguously
++ * (scores low), or not at all (raw low). Exported for the enclave summary. */
++.globl coloc_raw0
++coloc_raw0:
++    .space (16 * 8)
++.globl coloc_raw1
++coloc_raw1:
++    .space (16 * 8)
++/* Last value each thread read from V this round, for the HyperRace "contiguous
++ * values" rule: a hit counts only when the current read is the sibling's AND is
++ * consecutive to the previous read (a static resident value is NOT a run). 0 =
++ * no prior in-range read. Stub-internal, not exported. */
++coloc_prev0:
++    .space 8
++coloc_prev1:
++    .space 8
++
+ /*
+  * Description:
+  *     The file provides mitigations for SGX-Step
+@@ -191,12 +299,34 @@ aex_notify_c3_cache:
+ #define INFO_R15_OFFSET               (15*SE_WORDSIZE)
+ #define INFO_FLAGS_OFFSET             (16*SE_WORDSIZE)
+ #define INFO_RIP_OFFSET               (17*SE_WORDSIZE)
++/* The race now runs inside the mitigation region, where %rdi is no longer
++ * *info. The role is read straight from the TD (thread_data_t.coloc_role, field
++ * 24 on x64 => 24*8 = 192) with READ_TD_DATA, like get_thread_data in trts_pic.h. */
++#define COLOC_ROLE_TD_OFFSET          (24*SE_WORDSIZE)
++
++/* Co-location race parameters (mirror the constants in Enclave.cpp). */
++#define COLOC_N_ROUNDS                256
++#define COLOC_K_TESTS                 16
++#define COLOC_THRESHOLD               242
++#define COLOC_RANGE                   0x1000
++#define COLOC_T0_BEGIN                0x1000000000000000
++#define COLOC_T1_BEGIN                0x2000000000000000
++/* Bounded barrier spin. The SSA-marker join makes the common case rendezvous,
++ * but liveness must not depend on it: a mitigation handler must never block
++ * unboundedly (an attacker who never co-schedules the sibling -- or simply the
++ * sibling exiting first at shutdown -- would otherwise hang the enclave). If the
++ * sibling does not reach this round within the budget we abandon the race and
++ * resume, leaving the SSA marker set so the check retries. Co-located siblings
++ * rendezvous in microseconds, comfortably below one timer quantum (~ms). */
++#define COLOC_WAIT_BUDGET             0x40000
++#define COLOC_ENFORCE_MAX             8      /* in-stub retries before ud2 */
+ 
+ DECLARE_LOCAL_FUNC constant_time_apply_sgxstep_mitigation_and_continue_execution
+ /* Note: moving rsp upwards as a scratchpad register discards any data at lower
+  * addresses (i.e., these may be overwritten by nested exception handlers, but
+  * the stage-1 handler will always safeguard a red zone + rsvd area under the
+  * interrupted stack pointer). */
++
+     mov     INFO_RSP_OFFSET(%rdi), %rsp  /* rsp: pre-irq rsp */
+     mov     INFO_RIP_OFFSET(%rdi), %rax  /* rax: pre-irq rip */
+     mov     %rax, %r10
+@@ -220,8 +350,11 @@ DECLARE_LOCAL_FUNC constant_time_apply_sgxstep_mitigation_and_continue_execution
+     cmovb   RSVD_RIP_OFFSET(%rsp), %r10
+     mov     %r10, RSVD_RIP_OFFSET(%rsp)
+ 
+-// Copy RFLAGS onto the reserved stack area
++// Copy RFLAGS onto the reserved stack area. On a restart (CF=1) keep the saved
++// app RFLAGS rather than the race's garbage flags from the nested interrupt, so
++// the end-of-region flag repair (.ct_flag_repair) restores the real app flags.
+     mov     INFO_FLAGS_OFFSET(%rdi), %rax
++    cmovb   RSVD_FLAGS_OFFSET(%rsp), %rax
+     mov     %rax, RSVD_FLAGS_OFFSET(%rsp)
+ 
+ // If the mitigation was interrupted, restore the first q/dword of the red
+@@ -304,7 +437,12 @@ DECLARE_LOCAL_FUNC constant_time_apply_sgxstep_mitigation_and_continue_execution
+ # BEGIN MITIGATION CODE
+ ################################################################################
+ 
+-#define MITIGATION_CODE_ALIGNMENT 0x200
++/* 0x200 -> 0x800: the co-location race now lives inside the mitigation region
++ * (see .ct_check_write below), so the region no longer fits in 0x200 bytes
++ * (~0x410 with the epoch handshake). 0x800 keeps the whole region within a
++ * single 4KB page (0x800-aligned start + <0x800 bytes never crosses a page).
++ * Used only locally (the .align and the _to_be_discarded guard). */
++#define MITIGATION_CODE_ALIGNMENT 0x800
+ .align MITIGATION_CODE_ALIGNMENT
+ 
+ # Enable AEX Notify
+@@ -316,6 +454,385 @@ DECLARE_LOCAL_FUNC constant_time_apply_sgxstep_mitigation_and_continue_execution
+ __ct_mitigation_begin:
+     lfence
+ 
++/* =====================================================================
++ * Hyperthread co-location race (Racing in Hyperspace), run on every AEX,
++ * HERE inside the atomic region: AEX-Notify is already re-enabled above, so an
++ * interrupt during the race re-enters the stub and restarts this region (the
++ * TOCTOU window the old top-of-stub placement left open is closed).
++ *
++ * This is the original flag-USING race (Jo's Option C): it may clobber the six
++ * status flags freely; they are repaired from the saved app RFLAGS at
++ * .ct_flag_repair, just before the resume. No popf here, so %rsp never moves.
++ *
++ * Registers: only %rax,%rbx,%rcx,%rdx,%rsi,%rdi,%rbp (r8-r15 already hold the
++ * app's resumed values; %rsp must not move). The race clobbers the tickle
++ * registers, so .coloc_tickle_redo reloads them from the reserved area before
++ * the normal tickle/warm sequence. Role comes from the TD (READ_TD_DATA).
++ *
++ * Restart-safe: the handshake is epoch-tagged and monotonic (see .coloc_race_t0),
++ * so an AEX that restarts this region does not desync or hang the two threads.
++ * ===================================================================== */
++    READ_TD_DATA COLOC_ROLE_TD_OFFSET     # rax = coloc_role (0/1/2)
++    cmp     $1, %rax
++    je      .coloc_race_t0
++    cmp     $2, %rax
++    je      .coloc_race_t1
++    jmp     .coloc_tickle_redo            # role 0: not participating
++
++/* T0 race. Restart-safe handshake (Jo items 1 & 6): the sync words carry an
++ * epoch in the high 32 bits and the round in the low 32; both only ever grow, so
++ * there is no clear step (no problem-6 hang). On (re)entry a thread takes a FRESH
++ * epoch above both words (so a restart, which re-runs this code, bumps past the
++ * in-flight epoch); a thread that observes the sibling at a HIGHER epoch adopts
++ * it and restarts its own measurement, so both re-converge instead of deadlocking.
++ * T0 announces on coloc_sync1 and observes coloc_sync0. */
++.coloc_race_t0:
++    lea_pic coloc_v, %rbp                 # rbp = &V (persistent)
++    lea_pic coloc_sync1, %rdx             # rax = epoch(mine = sync1)
++    mov     (%rdx), %rax
++    shr     $32, %rax
++    lea_pic coloc_wait0, %rdx             # if WAITING, resume at my epoch (no bump)
++    mov     (%rdx), %rdx
++    cmp     $1, %rdx
++    je      .coloc_race_t0_setE
++    lea_pic coloc_sync0, %rdx             # else fresh: E = max(epoch(mine),sib) + 1
++    mov     (%rdx), %rdx
++    shr     $32, %rdx                     # epoch(sib = sync0)
++    cmp     %rdx, %rax
++    cmovb   %rdx, %rax                    # rax = max(epochs)
++    inc     %rax
++.coloc_race_t0_setE:
++    mov     %rax, %rbx                    # rbx = E (persistent)
++.coloc_race_t0_adopt:
++    lea_pic coloc_wait0, %rdx             # mid-race now: a restart anywhere below
++    movq    $1, (%rdx)                    # resumes this epoch (no bump). Cleared
++                                          # only at completion, so rounds 2..N are
++                                          # covered too.
++    xor     %ecx, %ecx                    # zero scores0[0..K)
++.coloc_race_t0_zero:
++    lea_pic coloc_scores0, %rdx
++    movq    $0, (%rdx,%rcx,8)
++    lea_pic coloc_raw0, %rdx
++    movq    $0, (%rdx,%rcx,8)
++    inc     %rcx
++    cmp     $COLOC_K_TESTS, %rcx
++    jl      .coloc_race_t0_zero
++    mov     $1, %rsi                      # rsi = round i = 1..N (monotonic up)
++.coloc_race_t0_round:
++    mov     %rbx, %rax                    # announce sync1 = (E<<32)|i (grows only)
++    shl     $32, %rax
++    or      %rsi, %rax
++    lea_pic coloc_sync1, %rdx
++    mov     %rax, (%rdx)
++    mfence
++    mov     $COLOC_WAIT_BUDGET, %ecx      # bounded spin budget for this round
++.coloc_race_t0_wait:
++    lea_pic coloc_sync0, %rdx
++    mov     (%rdx), %rdx                  # sib word (sync0)
++    mov     %rdx, %rax
++    shr     $32, %rax                     # es = epoch(sib)
++    cmp     %rbx, %rax
++    ja      .coloc_race_t0_newepoch       # es > E -> adopt newer epoch, restart
++    jb      .coloc_race_t0_waitdec        # es < E -> sibling behind, keep waiting
++    mov     %edx, %edx                    # sib round (low 32)
++    cmp     %rsi, %rdx
++    jae     .coloc_race_t0_pass           # sib round >= i -> barrier passed
++.coloc_race_t0_waitdec:
++    dec     %rcx                          # budget--; give up if the sibling never
++    jnz     .coloc_race_t0_wait           # shows (orphan race -> no partner)
++    jmp     .coloc_race_t0_giveup
++.coloc_race_t0_pass:
++    mfence
++    lea_pic coloc_prev0, %rdx             # reset the consecutive-run tracker
++    movq    $0, (%rdx)
++    xor     %ecx, %ecx                    # k = 0  (wait0 stays 1: still mid-race)
++.coloc_race_t0_k:
++    mov     (%rbp), %rax                  # HyperRace T0 = load-then-store: read V BEFORE
++                                          # our store (rax = result of the previous window)
++    movabs  $COLOC_T0_BEGIN, %rdx         # own tag = T0_BEGIN + k
++    lea     (%rdx,%rcx), %rdx
++    mov     %rdx, (%rbp)                  # store OUR tag to V
++    lea_pic coloc_pad0, %rdx              # padding_t0: pad0 dummy loads (opens next window)
++    mov     (%rdx), %rdx
++.coloc_race_t0_pad:
++    test    %rdx, %rdx
++    jle     .coloc_race_t0_pad_done
++    mov     (%rbp), %rdi                  # dummy load (discarded), keeps V hot
++    dec     %rdx
++    jmp     .coloc_race_t0_pad
++.coloc_race_t0_pad_done:
++    # Score rax. "Contiguous values" rule: a hit counts only if rax is the SIBLING's
++    # value AND consecutive to our previous in-range read (prev+1). A static resident
++    # value (prev==rax) is NOT a run, so the ownership-bias false hit is rejected.
++    mov     %rax, %rdi
++    movabs  $COLOC_T1_BEGIN, %rdx
++    sub     %rdx, %rdi                    # rdi = rax - T1_BEGIN
++    cmp     $COLOC_RANGE, %rdi
++    jae     .coloc_race_t0_outrange       # not the sibling's value -> run broken
++    lea_pic coloc_raw0, %rdx              # DIAGNOSTIC: read a sibling value at all
++    incq    (%rdx,%rcx,8)
++    lea_pic coloc_prev0, %rdx
++    mov     (%rdx), %rdi                  # rdi = prev in-range read (0 if none)
++    mov     %rax, (%rdx)                  # prev = rax
++    inc     %rdi                          # prev + 1
++    cmp     %rax, %rdi                    # consecutive?  rax == prev + 1
++    jne     .coloc_race_t0_nohit
++    lea_pic coloc_scores0, %rdx           # consecutive sibling run -> count
++    incq    (%rdx,%rcx,8)
++    jmp     .coloc_race_t0_nohit
++.coloc_race_t0_outrange:
++    lea_pic coloc_prev0, %rdx             # reset the run
++    movq    $0, (%rdx)
++.coloc_race_t0_nohit:
++    inc     %rcx                          # k++
++    cmp     $COLOC_K_TESTS, %rcx
++    jl      .coloc_race_t0_k
++    inc     %rsi                          # i++
++    cmp     $COLOC_N_ROUNDS, %rsi
++    jle     .coloc_race_t0_round          # i <= N -> next round
++    xor     %eax, %eax                    # best = max(scores0)
++    xor     %ecx, %ecx
++.coloc_race_t0_best:
++    lea_pic coloc_scores0, %rdx
++    mov     (%rdx,%rcx,8), %rdi
++    cmp     %rax, %rdi
++    cmovg   %rdi, %rax
++    inc     %rcx
++    cmp     $COLOC_K_TESTS, %rcx
++    jl      .coloc_race_t0_best
++    lea_pic coloc_threshold, %rdx         # verdict = best >= threshold (tunable)
++    cmp     (%rdx), %rax
++    setge   %al
++    movzbl  %al, %eax
++    lea_pic coloc_verdict0, %rdx
++    mov     %rax, (%rdx)
++    # ---- enforcement, IN the stub, on every AEX (rax = own verdict) ----
++    test    %rax, %rax
++    jnz     .coloc_race_t0_enf_ok         # co-located -> proceed
++    lea_pic coloc_enforce0, %rdx
++    mov     (%rdx), %rdx
++    test    %rdx, %rdx
++    jz      .coloc_race_t0_enf_ok         # enforce off (measure-only / teardown) -> tolerate
++.coloc_race_t0_fail:                      # non-join (giveup, enforce on) escalates here too
++    lea_pic coloc_tries0, %rdx
++    mov     (%rdx), %rax
++    inc     %rax
++    mov     %rax, (%rdx)
++    cmp     $COLOC_ENFORCE_MAX, %rax
++    jl      .coloc_race_t0                # retry the race in-stub (no app resume)
++    # confirmed failure: flag it and jump OUT of the region to the abort trap.
++    # (an in-region ud2 is swallowed by the restart detector at the top of the
++    # stub -> re-run race -> ud2 -> restart, forever; the trap faults outside the
++    # region, so coloc_ud_handler turns it into a real abort().)
++    lea_pic coloc_abort, %rdx
++    movq    $1, (%rdx)
++    jmp     .coloc_abort_trap             # -> enclave abort (does not return)
++.coloc_race_t0_enf_ok:
++    lea_pic coloc_tries0, %rdx
++    movq    $0, (%rdx)                    # reset counter on good verdict / tolerate
++    # ---- end enforcement ----
++    lea_pic coloc_wait0, %rdx             # race complete -> idle: the next fresh
++    movq    $0, (%rdx)                    # entry bumps the epoch (restarts resumed)
++    # Test COMPLETED -> place our marker: write 0 to our own SSA[0].rip. The CPU
++    # overwrites it with the real RIP on our next AEX; the sibling polls this
++    # (coloc_check) and rejoins the test as soon as it changes (paper I2).
++    mov     RSVD_AEXNOTIFY_ADDRESS_OFFSET(%rsp), %rdx
++    movq    $0, -31(%rdx)
++    jmp     .coloc_tickle_redo
++.coloc_race_t0_newepoch:
++    mov     %rax, %rbx                    # E = es (adopt sibling's newer epoch)
++    jmp     .coloc_race_t0_adopt
++.coloc_race_t0_giveup:
++    # Sibling did not rendezvous within the budget. If THIS thread's enforcement is
++    # ON, that is a FAILED check: a sibling that will not join is indistinguishable
++    # from an attacker who de-scheduled it off the HT pair, so escalate (retry,
++    # then abort) exactly like a verdict of 0. Silently resuming here would void
++    # the guarantee whenever the peer can be kept away. Only tolerate when enforce
++    # is off: measure-only benches, or this thread's own teardown (its work is done
++    # and it still races to support the peer).
++    lea_pic coloc_enforce0, %rdx
++    mov     (%rdx), %rdx
++    test    %rdx, %rdx
++    jnz     .coloc_race_t0_fail           # enforce on -> non-join == failure
++    lea_pic coloc_wait0, %rdx             # enforce off -> benign: go idle and resume
++    movq    $0, (%rdx)
++    jmp     .coloc_tickle_redo
++
++/* T1 race, symmetric: announces on coloc_sync0, observes coloc_sync1, tags with
++ * T1_BEGIN, counts T0 hits, pads with load+lfence. Same epoch handshake as T0. */
++.coloc_race_t1:
++    lea_pic coloc_v, %rbp
++    lea_pic coloc_sync0, %rdx             # rax = epoch(mine = sync0)
++    mov     (%rdx), %rax
++    shr     $32, %rax
++    lea_pic coloc_wait1, %rdx             # if WAITING, resume at my epoch (no bump)
++    mov     (%rdx), %rdx
++    cmp     $1, %rdx
++    je      .coloc_race_t1_setE
++    lea_pic coloc_sync1, %rdx             # else fresh: E = max(epoch(mine),sib) + 1
++    mov     (%rdx), %rdx
++    shr     $32, %rdx                     # epoch(sib = sync1)
++    cmp     %rdx, %rax
++    cmovb   %rdx, %rax
++    inc     %rax
++.coloc_race_t1_setE:
++    mov     %rax, %rbx                    # rbx = E
++.coloc_race_t1_adopt:
++    lea_pic coloc_wait1, %rdx             # mid-race now: restarts below resume this
++    movq    $1, (%rdx)                    # epoch (no bump); cleared only at completion
++    xor     %ecx, %ecx                    # zero scores1[0..K)
++.coloc_race_t1_zero:
++    lea_pic coloc_scores1, %rdx
++    movq    $0, (%rdx,%rcx,8)
++    lea_pic coloc_raw1, %rdx
++    movq    $0, (%rdx,%rcx,8)
++    inc     %rcx
++    cmp     $COLOC_K_TESTS, %rcx
++    jl      .coloc_race_t1_zero
++    mov     $1, %rsi                      # round i = 1..N
++.coloc_race_t1_round:
++    mov     %rbx, %rax                    # announce sync0 = (E<<32)|i
++    shl     $32, %rax
++    or      %rsi, %rax
++    lea_pic coloc_sync0, %rdx
++    mov     %rax, (%rdx)
++    mfence
++    mov     $COLOC_WAIT_BUDGET, %ecx      # bounded spin budget for this round
++.coloc_race_t1_wait:
++    lea_pic coloc_sync1, %rdx
++    mov     (%rdx), %rdx                  # sib word (sync1)
++    mov     %rdx, %rax
++    shr     $32, %rax                     # es = epoch(sib)
++    cmp     %rbx, %rax
++    ja      .coloc_race_t1_newepoch
++    jb      .coloc_race_t1_waitdec
++    mov     %edx, %edx                    # sib round
++    cmp     %rsi, %rdx
++    jae     .coloc_race_t1_pass
++.coloc_race_t1_waitdec:
++    dec     %rcx
++    jnz     .coloc_race_t1_wait
++    jmp     .coloc_race_t1_giveup
++.coloc_race_t1_pass:
++    mfence
++    lea_pic coloc_prev1, %rdx             # reset the consecutive-run tracker
++    movq    $0, (%rdx)
++    xor     %ecx, %ecx                    # k = 0  (wait1 stays 1: still mid-race)
++.coloc_race_t1_k:
++    movabs  $COLOC_T1_BEGIN, %rdx         # HyperRace T1 = store-then-load
++    lea     (%rdx,%rcx), %rdx
++    mov     %rdx, (%rbp)                  # store OUR tag to V first
++    lea_pic coloc_pad1, %rdx              # padding_t1: pad1 * (load + lfence) = window
++    mov     (%rdx), %rdx
++.coloc_race_t1_pad:
++    test    %rdx, %rdx
++    jle     .coloc_race_t1_pad_done
++    mov     (%rbp), %rdi
++    lfence
++    dec     %rdx
++    jmp     .coloc_race_t1_pad
++.coloc_race_t1_pad_done:
++    lfence
++    mov     (%rbp), %rax                  # read V BACK after the window
++    # Same "contiguous values" rule as T0, sibling range = T0_BEGIN.
++    mov     %rax, %rdi
++    movabs  $COLOC_T0_BEGIN, %rdx
++    sub     %rdx, %rdi
++    cmp     $COLOC_RANGE, %rdi
++    jae     .coloc_race_t1_outrange
++    lea_pic coloc_raw1, %rdx              # DIAGNOSTIC: read a sibling value at all
++    incq    (%rdx,%rcx,8)
++    lea_pic coloc_prev1, %rdx
++    mov     (%rdx), %rdi
++    mov     %rax, (%rdx)
++    inc     %rdi
++    cmp     %rax, %rdi
++    jne     .coloc_race_t1_nohit
++    lea_pic coloc_scores1, %rdx
++    incq    (%rdx,%rcx,8)
++    jmp     .coloc_race_t1_nohit
++.coloc_race_t1_outrange:
++    lea_pic coloc_prev1, %rdx
++    movq    $0, (%rdx)
++.coloc_race_t1_nohit:
++    inc     %rcx
++    cmp     $COLOC_K_TESTS, %rcx
++    jl      .coloc_race_t1_k
++    inc     %rsi
++    cmp     $COLOC_N_ROUNDS, %rsi
++    jle     .coloc_race_t1_round
++    xor     %eax, %eax
++    xor     %ecx, %ecx
++.coloc_race_t1_best:
++    lea_pic coloc_scores1, %rdx
++    mov     (%rdx,%rcx,8), %rdi
++    cmp     %rax, %rdi
++    cmovg   %rdi, %rax
++    inc     %rcx
++    cmp     $COLOC_K_TESTS, %rcx
++    jl      .coloc_race_t1_best
++    lea_pic coloc_threshold, %rdx         # verdict = best >= threshold (tunable)
++    cmp     (%rdx), %rax
++    setge   %al
++    movzbl  %al, %eax
++    lea_pic coloc_verdict1, %rdx
++    mov     %rax, (%rdx)
++    # ---- enforcement, IN the stub, on every AEX (rax = own verdict) ----
++    test    %rax, %rax
++    jnz     .coloc_race_t1_enf_ok         # co-located -> proceed
++    lea_pic coloc_enforce1, %rdx
++    mov     (%rdx), %rdx
++    test    %rdx, %rdx
++    jz      .coloc_race_t1_enf_ok         # enforce off (measure-only / teardown) -> tolerate
++.coloc_race_t1_fail:                      # non-join (giveup, enforce on) escalates here too
++    lea_pic coloc_tries1, %rdx
++    mov     (%rdx), %rax
++    inc     %rax
++    mov     %rax, (%rdx)
++    cmp     $COLOC_ENFORCE_MAX, %rax
++    jl      .coloc_race_t1                # retry the race in-stub (no app resume)
++    # confirmed failure: flag it and jump OUT of the region to the abort trap
++    # (see T0 above for why an in-region ud2 cannot exit).
++    lea_pic coloc_abort, %rdx
++    movq    $1, (%rdx)
++    jmp     .coloc_abort_trap             # -> enclave abort (does not return)
++.coloc_race_t1_enf_ok:
++    lea_pic coloc_tries1, %rdx
++    movq    $0, (%rdx)                    # reset counter on good verdict / tolerate
++    # ---- end enforcement ----
++    lea_pic coloc_wait1, %rdx             # race complete -> idle (next entry bumps)
++    movq    $0, (%rdx)
++    mov     RSVD_AEXNOTIFY_ADDRESS_OFFSET(%rsp), %rdx
++    movq    $0, -31(%rdx)
++    jmp     .coloc_tickle_redo
++.coloc_race_t1_newepoch:
++    mov     %rax, %rbx
++    jmp     .coloc_race_t1_adopt
++.coloc_race_t1_giveup:
++    # See T0 giveup: enforce on -> non-join is a failed check (escalate/abort);
++    # enforce off (measure-only / own teardown) -> tolerate and resume.
++    lea_pic coloc_enforce1, %rdx
++    mov     (%rdx), %rdx
++    test    %rdx, %rdx
++    jnz     .coloc_race_t1_fail           # enforce on -> non-join == failure
++    lea_pic coloc_wait1, %rdx             # enforce off -> benign: go idle and resume
++    movq    $0, (%rdx)
++    jmp     .coloc_tickle_redo
++
++.coloc_tickle_redo:
++    # The race clobbered the tickle registers; redo the prologue's tickle setup
++    # (flag-using is fine, flags are repaired at .ct_flag_repair).
++    mov     RSVD_STACK_TICKLE_OFFSET(%rsp), %rbp
++    mov     RSVD_CODE_TICKLE_OFFSET(%rsp), %rsi
++    mov     RSVD_DATA_TICKLE_OFFSET(%rsp), %rdx
++    mov     RSVD_C3_ADDRESS_OFFSET(%rsp), %rdi
++    shrb    $1, %bpl
++    mov     %rbp, %rbx
++    jnc     .coloc_tickle_done
++    sub     $0x1000, %rbx
++.coloc_tickle_done:
++/* ===================== end co-location race ===================== */
++
+ .ct_check_write:
+     movl    $63, %ecx
+     shlx    %rcx, %rsi, %rcx # Bit 0 in %rsi indicates whether data_tickle_address can be written
+@@ -341,9 +858,25 @@ __ct_mitigation_begin:
+     mov     (%rbp, %rcx), %eax
+     mov     (%rbx, %rcx), %eax
+     mov     (%rdx, %rcx), %eax
+-    jrcxz   .ct_restore_state
++    jrcxz   .ct_flag_repair
+     jmp     .ct_warm_caches_and_tlbs # loops 64 times
+ 
++.ct_flag_repair:
++# Option C (Jo's PLAN.md): the flag-using race above (and the 0002 cache check,
++# where applied) clobbered the six status flags that popf had restored. Restore
++# them from the saved app RFLAGS before resuming. SAHF can't set OF, so set OF
++# with an add that overflows iff saved OF=1, then SAHF loads CF/PF/AF/ZF/SF from
++# AH. %rax/%rcx are reloaded by .ct_restore_state just below, so clobbering them
++# here is fine; nothing after this touches flags, and a restart redoes the repair.
++    mov     RSVD_FLAGS_OFFSET(%rsp), %rcx
++    shr     $11, %rcx
++    and     $1, %ecx                 # rcx = saved OF (0 or 1)
++    mov     $0x7fffffffffffffff, %rax
++    add     %rcx, %rax               # overflow iff OF=1 -> OF = saved OF
++    mov     RSVD_FLAGS_OFFSET(%rsp), %rcx
++    mov     %cl, %ah                 # AH = low byte of saved flags
++    sahf                             # CF PF AF ZF SF = saved; OF untouched
++
+ .ct_restore_state:
+     movzx   %sil, %ecx # Bit 4 of %sil indicates whether cycles should be added
+     mov     RSVD_REDZONE_WORD_OFFSET(%rsp), %rdi
+@@ -368,6 +901,15 @@ __ct_mitigation_end:
+ __ct_mitigation_ret:
+     ret
+ 
++/* Out-of-region co-location abort trap. Reached only by `jmp .coloc_abort_trap`
++ * from the race tails after COLOC_ENFORCE_MAX failed retries, with coloc_abort
++ * already set to 1. It sits AFTER __ct_mitigation_end, so the stub's restart
++ * detector (which only restarts faults inside [__ct_mitigation_begin,
++ * __ct_mitigation_end]) does NOT swallow this #UD. coloc_ud_handler sees
++ * coloc_abort == 1 and calls abort() instead of stepping over the ud2. */
++.coloc_abort_trap:
++    ud2
++
+ .ct_aexnotify_end:
+ 
+ .sect   _to_be_discarded, "e", @nobits

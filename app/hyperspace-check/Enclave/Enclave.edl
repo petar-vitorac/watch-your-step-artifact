@@ -1,0 +1,40 @@
+enclave {
+    struct coloc_dbg {
+        uint64_t sync0;
+        uint64_t sync1;
+        uint64_t wait0;
+        uint64_t wait1;
+        uint64_t v;
+        uint64_t verdict0;
+        uint64_t verdict1;
+        uint64_t aex0;
+        uint64_t aex1;
+        uint64_t marker0;   /* *coloc_marker[0] (SSA[0].rip of T0), 0 if unset */
+        uint64_t marker1;   /* *coloc_marker[1] (SSA[0].rip of T1), 0 if unset */
+        int done0;
+        int done1;
+    };
+
+    trusted {
+        public void ecall_peek([out] struct coloc_dbg *o);
+        public void ecall_coloc_reset(void);
+        public void ecall_set_padding(int p0, int p1);
+        public void ecall_set_threshold(uint64_t t);
+        public uint64_t* ecall_get_ssa_rip(void);
+        public uint64_t ecall_confidential_work_t0(void);
+        public uint64_t ecall_confidential_work_t1(void);
+        public uint64_t ecall_get_aex_count(int which);
+
+        /* Benchmarks */
+        public uint64_t ecall_bench_micro(int which, uint64_t iters, int arm);
+        public void ecall_bench_mem_init(void);
+        public uint64_t ecall_bench_macro_mem(int which, int nthreads,
+                                              uint64_t nchains, uint64_t steps,
+                                              int do_check);
+    };
+
+    untrusted {
+        /* Debug logging: the enclave formats a line and the host prints it. */
+        void ocall_print([in, string] const char *s);
+    };
+};

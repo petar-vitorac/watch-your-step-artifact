@@ -1,0 +1,19 @@
+<EnclaveConfiguration>
+  <ProdID>0</ProdID>
+  <ISVSVN>0</ISVSVN>
+
+  <StackMaxSize>0x80000</StackMaxSize>
+  <!-- 0x4800000 = 72 MB: holds the macro 'memwalk' 64 MB table (MEMWALK_BUFN).
+       Reduce if EPC-constrained, or raise if your LLC is very large. -->
+  <HeapMaxSize>0x4800000</HeapMaxSize>
+
+  <!-- Two worker TCSs + one for the main thread's concurrent ecall_peek. -->
+  <TCSNum>3</TCSNum>
+  <TCSPolicy>1</TCSPolicy>
+
+  <DisableDebug>0</DisableDebug>
+  <MiscSelect>0</MiscSelect>
+  <MiscMask>0xFFFFFFFF</MiscMask>
+  
+  <EnableAEXNotify>1</EnableAEXNotify>
+</EnclaveConfiguration>

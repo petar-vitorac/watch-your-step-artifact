@@ -1,0 +1,9 @@
+enclave {
+    trusted {
+        /* Spin and count progress until *stop is set. All pointers are
+         * untrusted memory, so the host can watch them while we run. */
+        public void ecall_work([user_check] uint64_t *progress,
+                               [user_check] uint64_t *aex,
+                               [user_check] int *stop);
+    };
+};

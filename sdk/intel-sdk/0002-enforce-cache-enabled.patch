@@ -1,0 +1,91 @@
+diff --git a/sdk/trts/linux/trts_mitigation.S b/sdk/trts/linux/trts_mitigation.S
+index cbfa6c2f3e66..65a5e980cec5 100644
+--- a/sdk/trts/linux/trts_mitigation.S
++++ b/sdk/trts/linux/trts_mitigation.S
+@@ -38,6 +38,14 @@
+ .endif
+ .endm
+ 
++/* Probe lines for the cache-activation check, one per round. */
++#define CT_CACHE_ROUNDS 3
++    .data
++    .align 64
++ct_cache_probe:
++    .space 64 * CT_CACHE_ROUNDS
++ct_cache_probe_end:
++
+     .data
+     .align 0x1000   /* 4KB */
+ .globl aex_notify_c3_cache
+@@ -345,6 +353,71 @@
+     jmp     .ct_warm_caches_and_tlbs # loops 64 times
+ 
+ .ct_restore_state:
++/*
++ * Cache-activation check against AEX-NStep, which disables caching (CR0.CD=1).
++ * It is the last step of the atomic region, so any interrupt restarts it.
++ *
++ * - CR0.CD=1 does not flush the caches (no-fill mode: hits are still served),
++ *   so timing a line that is already cached proves nothing. We flush our own
++ *   probe line and check that a load can refill it: the first load after the
++ *   flush misses, the second one hits only if caching is enabled.
++ * - A hypervisor can scale the TSC seen by the enclave (VMX "use TSC scaling",
++ *   set before entry, so no AEX), so absolute cycle thresholds cannot be
++ *   trusted. We only compare the two intervals measured in this run:
++ *       pass  iff  miss >= CT_CACHE_MIN  &&  miss >= CT_CACHE_RATIO * hit
++ *   Both intervals include the same rdtscp overhead (~66 ticks on an
++ *   i7-1280P, vs. ~16 for the hit itself), so the ratio is ~4 with caching
++ *   on and ~1 with caching off. CT_CACHE_MIN rejects a TSC scaled down so far
++ *   that intervals read ~0. Calibrate both with ../../cache-check.
++ * - The app's RFLAGS were already restored by the popf above, so the check is
++ *   flag-free (mov, lea, not, shlx/shrx, fences, clflush, rdtscp, jrcxz).
++ * - Clobbers rax, rbx, rcx, rdx, rdi, rbp, which are reloaded below; keeps rsi.
++ * - On failure it executes ud2 inside the region: the #UD interrupts the
++ *   mitigation, which therefore restarts and repeats the check. A spurious
++ *   failure (noise) thus only costs a retry, while with caching disabled the
++ *   stub never reaches the EARP (a denial of service, which is out of scope).
++ * - Noise can inflate the miss, so all CT_CACHE_ROUNDS rounds must pass.
++ */
++#define CT_CACHE_MIN    32
++#define CT_CACHE_RATIO  3   /* lea (x, x, RATIO-1): RATIO in 2, 3, 5 or 9 */
++.macro CT_RDTSC64 dst       /* \dst = 64-bit TSC; clobbers rax, rcx, rdx */
++    rdtscp                  /* waits for all prior instructions and loads */
++    mov     $32, %ecx
++    shlx    %rcx, %rdx, %rdx
++    lea     (%rax, %rdx), \dst
++.endm
++    lea_pic ct_cache_probe, %rdi        # rdi = probe line of the current round
++.ct_cache_round:
++    clflush (%rdi)
++    mfence                              # flush done before the timed loads
++    CT_RDTSC64 %rbx                     # rbx = t1
++    lfence                              # no later instruction before t1
++    mov     (%rdi), %rax                # miss; refills the line iff caching is on
++    CT_RDTSC64 %rbp                     # rbp = t2 (after the miss completed)
++    lfence                              # no later instruction before t2
++    mov     (%rdi), %rax                # hit iff caching is on
++    CT_RDTSC64 %rax                     # rax = t3
++    not     %rbx
++    lea     1(%rbp, %rbx), %rbx         # rbx = miss = t2 - t1
++    not     %rbp
++    lea     1(%rax, %rbp), %rax         # rax = hit  = t3 - t2
++    lea     (%rax, %rax, CT_CACHE_RATIO-1), %rax
++    not     %rax
++    lea     1(%rbx, %rax), %rax         # rax = miss - RATIO*hit
++    lea     -CT_CACHE_MIN(%rbx), %rdx   # rdx = miss - MIN
++    mov     $63, %ecx
++    shrx    %rcx, %rax, %rax            # 1 iff ratio condition fails
++    shrx    %rcx, %rdx, %rdx            # 1 iff minimum condition fails
++    lea     (%rax, %rdx), %rcx
++    jrcxz   1f                          # round passed
++    ud2                                 # caching disabled: restart the stub
++1:  lea     64(%rdi), %rdi              # next probe line
++    lea_pic ct_cache_probe_end, %rcx
++    not     %rcx
++    lea     1(%rdi, %rcx), %rcx         # rcx = rdi - end, 0 after the last round
++    jrcxz   .ct_cache_done
++    jmp     .ct_cache_round
++.ct_cache_done:
+     movzx   %sil, %ecx # Bit 4 of %sil indicates whether cycles should be added
+     mov     RSVD_REDZONE_WORD_OFFSET(%rsp), %rdi
+     mov     %rdi, -SE_WORDSIZE(%rsp) # restore the first q/dword of the red zone
