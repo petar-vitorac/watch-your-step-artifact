@@ -1,3 +1,17 @@
+# CTD patches
+
+§3.1. Patches against the SDK's CTD (`sdk/trts`):
+
+- `ctd_cselect_mitigation_rip.patch`: the zero-step oracle fix. Before calling
+  the CTD, select in constant time the stored `RIP` if the last interrupt hit
+  the mitigation. A revised version is upstream in SGX SDK 2.25.
+- `ctd_shift.patch`: fixes the shift used when the instruction crosses a page
+  boundary (the variable-count shift produced garbage bytes).
+
+`ctd.c`/`ctd_test.c` is a standalone user-space test of the CTD with an
+instruction placed across a page boundary. Build with `make` (buggy) or
+`CTD_FIX=1 make` (fixed) and run `./ctd_test`:
+
 ```
 jo@librem:~/Documents/ctd-exploit/ctd-fix$ make clean all && ./ctd_test
 rm -Rf ctd_test

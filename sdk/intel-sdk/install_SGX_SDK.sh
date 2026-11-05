@@ -15,8 +15,9 @@ function ci_silent() {
     fi
 }
 
-git submodule init
-git submodule update
+if [ ! -d linux-sgx ]; then
+    git clone -b sgx_2.23 https://github.com/intel/linux-sgx.git
+fi
 
 # ----------------------------------------------------------------------
 echo "[ patching SDK ]"

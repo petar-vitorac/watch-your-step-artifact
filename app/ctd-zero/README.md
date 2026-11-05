@@ -1,3 +1,13 @@
+# CTD zero-step oracle PoC
+
+§3.1 and §5.1. Shows that the Stage-I CTD dereferences `SSA[0].RIP` even after
+an interrupt in the mitigation, so the accessed code page tells a zero-step
+apart from a single-step. AEXs are triggered with page faults instead of
+timer interrupts. See `ISSUE.md` for the write-up sent to Intel.
+
+Needs the SDK with `0001-reconfigure-AEP-TCS-ebase.patch` (`sdk/intel-sdk`)
+and does not include the CTD fix.
+
 Example output:
 
 ```
