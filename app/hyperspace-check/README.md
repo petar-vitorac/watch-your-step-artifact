@@ -1,15 +1,10 @@
 # Core co-location
 
-§4.3 and §5.4. Enclave with a thread pair that runs the HyperRace-style
-co-location test in the atomic stub and checks the sibling's SSA marker.
-
-Needs the SDK with `0003-hyperspace-check.patch`.
+§4.3, §5.4. Needs patch 0003. `cpu0`/`cpu1` must be siblings on one core.
 
 ```
 make
-./app demo  [cpu0 cpu1]                          # show the test and sibling monitoring
-./app micro [cpu0 cpu1] [n]                      # cost per resumption (§5.4)
-./app macro [cpu0 cpu1] [chains] [steps] [reps]  # end-to-end workload (§5.4)
+./app demo  [cpu0 cpu1]
+./app micro [cpu0 cpu1] [n]                      # cost per resumption
+./app macro [cpu0 cpu1] [chains] [steps] [reps]  # end-to-end workload
 ```
-
-`cpu0`/`cpu1` must be the two logical CPUs of one physical core.
