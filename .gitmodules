@@ -1,3 +1,0 @@
-[submodule "sdk/intel-sdk/linux-sgx"]
-	path = sdk/intel-sdk/linux-sgx
-	url = https://github.com/01org/linux-sgx.git

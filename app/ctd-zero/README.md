@@ -1,3 +1,7 @@
+# CTD zero-step oracle PoC
+
+§3.1, §5.1. The CTD dereferences `SSA[0].RIP` even after an interrupt in the mitigation, revealing zero-steps. Details in `ISSUE.md`.
+
 Example output:
 
 ```

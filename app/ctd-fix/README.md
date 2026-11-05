@@ -1,3 +1,8 @@
+# CTD fix
+
+§3.1. `ctd_cselect_mitigation_rip.patch` fixes the zero-step oracle (upstream in SDK 2.25).
+`ctd_shift.patch` fixes the cross-page shift in the CTD; test with `make` / `CTD_FIX=1 make` and `./ctd_test`:
+
 ```
 jo@librem:~/Documents/ctd-exploit/ctd-fix$ make clean all && ./ctd_test
 rm -Rf ctd_test
