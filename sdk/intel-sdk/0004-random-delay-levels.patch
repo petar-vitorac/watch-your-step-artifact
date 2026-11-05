@@ -1,0 +1,87 @@
+diff --git a/sdk/trts/linux/trts_mitigation.S b/sdk/trts/linux/trts_mitigation.S
+index cbfa6c2..035f8ed 100644
+--- a/sdk/trts/linux/trts_mitigation.S
++++ b/sdk/trts/linux/trts_mitigation.S
+@@ -346,6 +346,7 @@ __ct_mitigation_begin:
+ 
+ .ct_restore_state:
+     movzx   %sil, %ecx # Bit 4 of %sil indicates whether cycles should be added
++    and $0x18, %ecx
+     mov     RSVD_REDZONE_WORD_OFFSET(%rsp), %rdi
+     mov     %rdi, -SE_WORDSIZE(%rsp) # restore the first q/dword of the red zone
+     mov     RSVD_RDI_OFFSET(%rsp), %rdi
+@@ -356,9 +357,15 @@ __ct_mitigation_begin:
+     mov     RSVD_RAX_OFFSET(%rsp), %rax
+ 
+ # Inject random cycle noise
+-    jrcxz  .ct_restore_rcx
++    test $0x08, %ecx # bit 3
++    jz .ct_delay_2
+     CYCLE_DELAY 20, %rsp
+ 
++.ct_delay_2:
++    test $0x10, %ecx # bit 4
++    jz .ct_restore_rcx
++    CYCLE_DELAY 40, %rsp
++
+ .ct_restore_rcx:
+     mov     RSVD_RCX_OFFSET(%rsp), %rcx
+ __ct_mitigation_end:
+diff --git a/sdk/trts/trts_veh.cpp b/sdk/trts/trts_veh.cpp
+index a30f1ed..ad2f441 100644
+--- a/sdk/trts/trts_veh.cpp
++++ b/sdk/trts/trts_veh.cpp
+@@ -283,17 +283,48 @@ static void apply_constant_time_sgxstep_mitigation_and_continue_execution(sgx_ex
+     code_tickle_page = cselect64(ct_result, 2, code_tickle_page | 0x1, code_tickle_page);
+     code_tickle_page = cselect64(data_tickle_address_is_within_enclave, 1, code_tickle_page, code_tickle_page & ~0x1);
+ 
+-    // Pop an entropy byte from the entropy cache
+-    if (--thread_data->aex_notify_entropy_remaining < 0) {
++    // Pop ~~an~~ two entropy byte from the entropy cache
++    thread_data->aex_notify_entropy_remaining -= 3;
++    if (thread_data->aex_notify_entropy_remaining < 0) {
+         if (0 == do_rdrand(&thread_data->aex_notify_entropy_cache))
+         {
+             thread_data->exception_flag = -1;
+             abort();
+         }
+-        thread_data->aex_notify_entropy_remaining = 31;
++        thread_data->aex_notify_entropy_remaining = 30;
+     }
+-    code_tickle_page |= (thread_data->aex_notify_entropy_cache & 1) << 4;
+-    thread_data->aex_notify_entropy_cache >>= 1;
++
++    // 25% chance
++    // code_tickle_page |= ((thread_data->aex_notify_entropy_cache & 1) & ((thread_data->aex_notify_entropy_cache & 2) >> 1)) << 4;
++    // thread_data->aex_notify_entropy_cache >>= 2;
++    
++    // 100% chance
++    //code_tickle_page |= 1 << 4;
++    //thread_data->aex_notify_entropy_cache >>= 2;
++    
++    // 75% chance
++    // code_tickle_page |= (thread_data->aex_notify_entropy_cache & 1) << 3;
++    // thread_data->aex_notify_entropy_cache >>= 1;
++    // code_tickle_page |= (thread_data->aex_notify_entropy_cache & 1) << 3;
++    // thread_data->aex_notify_entropy_cache >>= 1;
++    //more
++    // code_tickle_page |= (thread_data->aex_notify_entropy_cache & 1) << 3;
++    // thread_data->aex_notify_entropy_cache >>= 1;    
++    //more
++    // code_tickle_page |= (thread_data->aex_notify_entropy_cache & 1) << 3;
++    // thread_data->aex_notify_entropy_cache >>= 1;   
++
++    // 50% chance
++    //code_tickle_page |= (thread_data->aex_notify_entropy_cache & 1) << 4;
++    //thread_data->aex_notify_entropy_cache >>= 2;
++
++    // pass 2 randomness bits
++    code_tickle_page |= ((thread_data->aex_notify_entropy_cache & 1) << 4) | ((thread_data->aex_notify_entropy_cache & 2) << 2); //real
++    // code_tickle_page |= 1 << 3;
++    // code_tickle_page |= 1 << 4;
++    // code_tickle_page |= 1 << 4 | 1 << 3;
++    // code_tickle_page |= ((thread_data->aex_notify_entropy_cache & 1) << 4) | ((thread_data->aex_notify_entropy_cache & 1) << 3); // both same
++    thread_data->aex_notify_entropy_cache >>= 2;
+ 
+     // There are three additional "implicit" parameters to this function:
+     // 1. The low-order bit of `stack_tickle_pages` is 1 if a second stack
