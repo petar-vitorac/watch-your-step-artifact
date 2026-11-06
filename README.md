@@ -1,6 +1,6 @@
 # watch-your-step-artifact
 
-Artifact for *Watch Your Step: Hardening Interrupt-Aware SGX Enclaves Against Advanced Single Stepping Attacks*.
+Artifact for *Watch Your Step: Strengthening Single-Stepping Defenses for Interrupt-Aware SGX Enclaves*.
 
 - `sdk/intel-sdk`: SDK patches (§3.2, §4.2, §4.3)
 - `app/ctd-zero`: CTD zero-step oracle PoC (§3.1, §5.1)
