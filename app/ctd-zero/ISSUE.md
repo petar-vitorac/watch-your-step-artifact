@@ -1,4 +1,4 @@
-    ## Issue 3: CTD `*RIP` dereference acts as a "zero-step oracle"
+## Issue: CTD `*RIP` dereference acts as a "zero-step oracle"
 
 When interrupting the atomic mitigation code itself, a nested context will be built and the CTD will be ran with the RIP pointing in the mitigation. Only later (during the atomic mitigation stub), will it be detected that the mitigation needs to be rolled back and the old CTD result used.
 
