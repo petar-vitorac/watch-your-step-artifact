@@ -8,7 +8,7 @@
 #include <asm/processor.h>
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("ND");
+MODULE_AUTHOR("XX");
 MODULE_DESCRIPTION("Kernel module to disable and restore CPU caches on a specified core");
 
 #ifndef MSR_IA32_MTRR_DEF_TYPE
