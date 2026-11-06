@@ -4,7 +4,7 @@
 
 ```
 make
-./app demo  [cpu0 cpu1]
+./app demo  [cpu0 cpu1] [pad0 pad1 [threshold]]
 ./app micro [cpu0 cpu1] [n]                      # cost per resumption
 ./app macro [cpu0 cpu1] [chains] [steps] [reps]  # end-to-end workload
 ```

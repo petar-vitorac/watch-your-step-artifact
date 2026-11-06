@@ -1,10 +1,5 @@
-/*
- * Test enclave for the cache-activation check in the AEX-Notify stub
- * (sdk/intel-sdk/0002-enforce-cache-enabled.patch). It only spins and counts
- * its progress; the AEX handler counts every AEX, including the #UD of a
- * failed check. With caching disabled, the stub should keep failing the check
- * (ud2 -> AEX -> restart), so the AEX count grows while progress stalls.
- */
+/* Test enclave for the cache-activation check (patch 0002): spins and counts
+ * progress and AEXs. */
 #include <stdint.h>
 #include <sgx_trts_aex.h>
 #include <sgx_trts_exception.h>

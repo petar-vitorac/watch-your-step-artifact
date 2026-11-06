@@ -1,8 +1,8 @@
 diff --git a/sdk/trts/linux/trts_mitigation.S b/sdk/trts/linux/trts_mitigation.S
-index cbfa6c2f3e66..65a5e980cec5 100644
+index cbfa6c2..6246b48 100644
 --- a/sdk/trts/linux/trts_mitigation.S
 +++ b/sdk/trts/linux/trts_mitigation.S
-@@ -38,6 +38,14 @@
+@@ -38,6 +38,14 @@ CYCLE_DELAY "(\n-1)" \r
  .endif
  .endm
  
@@ -17,7 +17,7 @@ index cbfa6c2f3e66..65a5e980cec5 100644
      .data
      .align 0x1000   /* 4KB */
  .globl aex_notify_c3_cache
-@@ -345,6 +353,71 @@
+@@ -345,6 +353,68 @@ __ct_mitigation_begin:
      jmp     .ct_warm_caches_and_tlbs # loops 64 times
  
  .ct_restore_state:
@@ -29,21 +29,18 @@ index cbfa6c2f3e66..65a5e980cec5 100644
 + *   so timing a line that is already cached proves nothing. We flush our own
 + *   probe line and check that a load can refill it: the first load after the
 + *   flush misses, the second one hits only if caching is enabled.
-+ * - A hypervisor can scale the TSC seen by the enclave (VMX "use TSC scaling",
-+ *   set before entry, so no AEX), so absolute cycle thresholds cannot be
-+ *   trusted. We only compare the two intervals measured in this run:
++ * - The TSC can be scaled by a hypervisor, so we only compare the two
++ *   intervals measured in this run:
 + *       pass  iff  miss >= CT_CACHE_MIN  &&  miss >= CT_CACHE_RATIO * hit
 + *   Both intervals include the same rdtscp overhead (~66 ticks on an
 + *   i7-1280P, vs. ~16 for the hit itself), so the ratio is ~4 with caching
 + *   on and ~1 with caching off. CT_CACHE_MIN rejects a TSC scaled down so far
-+ *   that intervals read ~0. Calibrate both with ../../cache-check.
++ *   that intervals read ~0. Calibrate both with app/cache-check.
 + * - The app's RFLAGS were already restored by the popf above, so the check is
 + *   flag-free (mov, lea, not, shlx/shrx, fences, clflush, rdtscp, jrcxz).
 + * - Clobbers rax, rbx, rcx, rdx, rdi, rbp, which are reloaded below; keeps rsi.
-+ * - On failure it executes ud2 inside the region: the #UD interrupts the
-+ *   mitigation, which therefore restarts and repeats the check. A spurious
-+ *   failure (noise) thus only costs a retry, while with caching disabled the
-+ *   stub never reaches the EARP (a denial of service, which is out of scope).
++ * - On failure it executes ud2 inside the region, which restarts the
++ *   mitigation and repeats the check (noise only costs a retry).
 + * - Noise can inflate the miss, so all CT_CACHE_ROUNDS rounds must pass.
 + */
 +#define CT_CACHE_MIN    32

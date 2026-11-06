@@ -16,7 +16,7 @@
 
 static sgx_enclave_id_t eid;
 
-// Debug sink for the enclave's coloc logging (see Enclave.edl untrusted).
+// Enclave debug log.
 extern "C" void ocall_print(const char *s) {
     fputs(s, stderr);
     fflush(stderr);
@@ -28,13 +28,7 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-// Reference-cycle counter (TSC); rdtscp serializes against prior instructions.
-// We time from the host for simplicity -- TSC is invariant and synchronized
-// across cores, and the enclave-boundary overhead is negligible over these
-// regions. (On SGX2 the enclave itself *can* rdtsc, but its TSC is still
-// OS-manipulable/untrusted -- which is exactly why the co-location test uses a
-// data race rather than a clock -- so an in-enclave rdtsc would be for tighter
-// benchmarking only, never for the security mechanism.)
+// TSC, for benchmarking only (the co-location check itself uses no clock).
 static inline uint64_t now_cyc(void) {
     unsigned lo, hi, aux;
     __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
@@ -98,7 +92,7 @@ static int run_demo(int cpu0, int cpu1) {
     pthread_create(&th0, NULL, demo_worker, &a0);
     pthread_create(&th1, NULL, demo_worker, &a1);
 
-    /* Concurrent monitor on the main thread's TCS (needs TCSNum>=3). */
+    /* Poll the race state from a third TCS until both workers are done. */
     for (int t = 0; t < 240; t++) {
         struct coloc_dbg d;
         if (ecall_peek(eid, &d) == SGX_SUCCESS) {
@@ -133,7 +127,7 @@ static void *micro_worker(void *opaque) {
     return NULL;
 }
 
-/* Two co-located threads each drive `iters` AEXs; returns wall-clock seconds. */
+/* Two co-located threads each drive `iters` AEXs. */
 static struct timing run_micro_pass(int cpu0, int cpu1, uint64_t iters, int arm,
                                     uint64_t *aex0, uint64_t *aex1) {
     ecall_coloc_reset(eid);
@@ -171,7 +165,6 @@ static int run_micro(int cpu0, int cpu1, uint64_t N) {
 
 /* ============================= macro mode ============================= */
 
-// memwalk: a = nchains, b = steps per chain. Checkpoint fires every loop iter.
 struct macro_arg {
     int which, cpu, nthreads;
     uint64_t nchains, steps;
@@ -220,7 +213,7 @@ static struct timing run_macro_2(int cpu0, int cpu1, uint64_t nchains, uint64_t 
 }
 
 static int run_macro(int cpu0, int cpu1, uint64_t nchains, uint64_t steps, int reps) {
-    ecall_bench_mem_init(eid);   // build the table once, before timing
+    ecall_bench_mem_init(eid);   // build the table before timing
     printf("[macro] memwalk: %lu chains x %lu dependent loads; cpus %d,%d; "
            "checkpoint every iter; avg of %d runs\n",
            (unsigned long)nchains, (unsigned long)steps, cpu0, cpu1, reps);
@@ -228,7 +221,7 @@ static int run_macro(int cpu0, int cpu1, uint64_t nchains, uint64_t steps, int r
     uint64_t c1 = 0, c2nc = 0, c2c = 0;
     double t1 = 0, t2nc = 0, t2c = 0;    // seconds
     double y1 = 0, y2nc = 0, y2c = 0;    // TSC cycles
-    for (int r = 0; r < reps; r++) {           // interleave the 3 configs each rep
+    for (int r = 0; r < reps; r++) {           // interleave the 3 configs
         struct timing a = run_macro_1(cpu0, nchains, steps, &c1);
         struct timing b = run_macro_2(cpu0, cpu1, nchains, steps, 0, &c2nc);
         struct timing d = run_macro_2(cpu0, cpu1, nchains, steps, 1, &c2c);
@@ -260,8 +253,8 @@ int main(int argc, char **argv) {
      * Usage:
      *   ./app [demo] [cpu0 cpu1] [pad0 pad1 [threshold]]
      *   ./app micro    [cpu0 cpu1] [iters]
-     *   ./app macro    [cpu0 cpu1] [nchains] [steps] [reps]  # memwalk; avg over reps (default 100)
-     * cpu0/cpu1 should be the two logical CPUs of ONE physical core (siblings):
+     *   ./app macro    [cpu0 cpu1] [nchains] [steps] [reps]
+     * cpu0/cpu1 must be siblings on one physical core:
      *   cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list
      */
     const char *mode = "demo";

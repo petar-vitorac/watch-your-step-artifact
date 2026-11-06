@@ -1,6 +1,6 @@
 /*
- * Runs the test enclave pinned to the core on which ../disable-cache disables
- * caching (target_cpu in disable_cache.c, default 10), and prints the
+ * Runs the test enclave pinned to the core on which utility/cache-control-kernel
+ * disables caching (target_cpu in disable_cache.c, default 10), and prints the
  * enclave's progress and AEX count in three phases: caches on, off, on.
  *
  *   usage: sudo ./app [cpu] [seconds per phase]

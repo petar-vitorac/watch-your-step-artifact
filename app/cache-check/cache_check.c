@@ -1,19 +1,11 @@
 /*
- * User-space calibration tool for the cache-activation check in the AEX-Notify
- * stub (sdk/intel-sdk/0002-enforce-cache-enabled.patch). It runs the same
- * instruction sequence as the stub and prints, per measurement, the miss and
- * hit intervals (in TSC ticks, each including the rdtscp overhead) and whether
- * the stub would pass. Run it pinned to a core, once with caches enabled and
- * once with them disabled on that core (../disable-cache), to pick
- * CT_CACHE_MIN/CT_CACHE_RATIO.
+ * User-space calibration of the cache-activation check (patch 0002). Runs the
+ * stub's instruction sequence and prints the miss/hit intervals (TSC ticks,
+ * including rdtscp overhead) and whether the check would pass. Run once with
+ * caches enabled and once disabled (utility/cache-control-kernel).
  *
  *   usage: taskset -c <cpu> ./cache_check [n] > out.csv
- *   columns: miss,hit,pass
- *   (miss/hit of the last executed round; pass = 1 iff all CT_CACHE_ROUNDS
- *   rounds passed)
- *
- * Unlike in the stub, an interrupt here is not detected and shows up as an
- * outlier; in the stub, it restarts the mitigation including the check.
+ *   columns: miss,hit,pass (miss/hit of the last round; pass = all rounds passed)
  */
 #include <stdio.h>
 #include <stdlib.h>
