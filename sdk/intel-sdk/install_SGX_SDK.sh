@@ -51,7 +51,7 @@ echo "[ installing SDK system-wide ]"
 cd linux/installer/bin/
 sudo ./sgx_linux_x64_sdk_*.bin << EOF
 no
-/opt/petar
+/opt/intel
 EOF
 cd ../../../
 

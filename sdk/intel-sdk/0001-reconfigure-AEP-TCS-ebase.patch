@@ -1,6 +1,4 @@
 From 07022d778a8be3ad8916785722a1b2638fa8f1df Mon Sep 17 00:00:00 2001
-From: Jo Van Bulck <jo.vanbulck@cs.kuleuven.be>
-Date: Thu, 3 Apr 2025 19:15:46 +0000
 Subject: [PATCH] SGX-Step SDK patches to reconfigure AEP/TCS
 
 ---

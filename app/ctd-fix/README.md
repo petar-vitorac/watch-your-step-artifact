@@ -4,7 +4,7 @@
 `ctd_shift.patch` fixes the cross-page shift in the CTD; test with `make` / `CTD_FIX=1 make` and `./ctd_test`:
 
 ```
-jo@librem:~/Documents/ctd-exploit/ctd-fix$ make clean all && ./ctd_test
+$ make clean all && ./ctd_test
 rm -Rf ctd_test
 gcc -mavx2 -O3 -masm=intel -g -DCTD_UNIT_TEST ctd.c ctd_test.c asm.S -o ctd_test
 objdump -D ctd_test | grep -B 2 -A 8 "ffe_instr>:"
@@ -23,7 +23,7 @@ RIP @0x5640f7f39ffe -> 0xbbbbbbbb3c488941
 instr_data       : aaaaaaaaaaaaaaaaaaaaaaaaaaaa4189
 instr_data << 14 : 0080aaaaaaaaaaaa0080aaaaaaaaaa6a
 rv = 2; ans=deadbef075a96568
-jo@librem:~/Documents/ctd-exploit/ctd-fix$ CTD_FIX=1 make clean all && ./ctd_test
+$ CTD_FIX=1 make clean all && ./ctd_test
 rm -Rf ctd_test
 gcc -mavx2 -O3 -masm=intel -g -DCTD_UNIT_TEST -DCTD_FIX ctd.c ctd_test.c asm.S -o ctd_test
 objdump -D ctd_test | grep -B 2 -A 8 "ffe_instr>:"

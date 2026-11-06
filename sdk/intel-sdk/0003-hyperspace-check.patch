@@ -202,7 +202,7 @@ index cbfa6c2f..98906951 100644
 + * interrupt during the race re-enters the stub and restarts this region (the
 + * TOCTOU window the old top-of-stub placement left open is closed).
 + *
-+ * This is the original flag-USING race (Jo's Option C): it may clobber the six
++ * This is the original flag-USING race (Option C): it may clobber the six
 + * status flags freely; they are repaired from the saved app RFLAGS at
 + * .ct_flag_repair, just before the resume. No popf here, so %rsp never moves.
 + *
@@ -221,7 +221,7 @@ index cbfa6c2f..98906951 100644
 +    je      .coloc_race_t1
 +    jmp     .coloc_tickle_redo            # role 0: not participating
 +
-+/* T0 race. Restart-safe handshake (Jo items 1 & 6): the sync words carry an
++/* T0 race. Restart-safe handshake: the sync words carry an
 + * epoch in the high 32 bits and the round in the low 32; both only ever grow, so
 + * there is no clear step (no problem-6 hang). On (re)entry a thread takes a FRESH
 + * epoch above both words (so a restart, which re-runs this code, bumps past the
@@ -587,7 +587,7 @@ index cbfa6c2f..98906951 100644
      jmp     .ct_warm_caches_and_tlbs # loops 64 times
  
 +.ct_flag_repair:
-+# Option C (Jo's PLAN.md): the flag-using race above (and the 0002 cache check,
++# Option C: the flag-using race above (and the 0002 cache check,
 +# where applied) clobbered the six status flags that popf had restored. Restore
 +# them from the saved app RFLAGS before resuming. SAHF can't set OF, so set OF
 +# with an add that overflows iff saved OF=1, then SAHF loads CF/PF/AF/ZF/SF from
